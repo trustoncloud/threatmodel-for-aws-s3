@@ -73,21 +73,30 @@ jobs:
 
       # Releases ship the ThreatModel files, so only a change to them, or a
       # manual run, publishes one. Runs started by the render scripts or this
-      # workflow only refresh the generated outputs.
+      # workflow only refresh the generated outputs. When a push cannot be
+      # checked, nothing is published and the run says so.
       - name: Check whether the ThreatModel JSON changed
         id: json
         env:
           BEFORE: ${{ github.event.before }}
         run: |
-          if [ "$GITHUB_EVENT_NAME" != push ] || [ -z "$BEFORE" ] \
-             || [ "$BEFORE" = 0000000000000000000000000000000000000000 ] \
-             || ! git fetch --quiet --depth=1 origin "$BEFORE"; then
+          if [ "$GITHUB_EVENT_NAME" = workflow_dispatch ]; then
             echo "changed=true" >> "$GITHUB_OUTPUT"
-          elif git diff --quiet "$BEFORE" "$GITHUB_SHA" -- ':(glob)*.json'; then
-            echo "changed=false" >> "$GITHUB_OUTPUT"
-          else
-            echo "changed=true" >> "$GITHUB_OUTPUT"
+            exit 0
           fi
+          rc=2
+          if [ "$GITHUB_EVENT_NAME" = push ] && [ -n "$BEFORE" ] \
+             && [ "$BEFORE" != 0000000000000000000000000000000000000000 ] \
+             && git fetch --quiet --depth=1 origin "$BEFORE"; then
+            rc=0
+            git diff --quiet "$BEFORE" "$GITHUB_SHA" -- ':(glob)*.json' || rc=$?
+          fi
+          case $rc in
+            0) echo "changed=false" >> "$GITHUB_OUTPUT" ;;
+            1) echo "changed=true" >> "$GITHUB_OUTPUT" ;;
+            *) echo "::warning::Could not tell whether a ThreatModel JSON changed, so no release was published. Run this workflow manually to publish one."
+               echo "changed=false" >> "$GITHUB_OUTPUT" ;;
+          esac
 
       - name: Compute release tag
         if: steps.json.outputs.changed == 'true'
@@ -162,10 +171,11 @@ jobs:
             exit 1
           fi
 
-      # When this run fails, a pull request left open by an earlier run carries
-      # outputs from older render inputs: close it rather than leave it
-      # mergeable. Skipped when the inputs changed again after this run's
-      # commit, since the run for that change owns the pull request then.
+      # When this run fails, the open bot pull request may carry outputs from
+      # render inputs that no longer match the branch. The bot commit sits on
+      # the commit it was rendered from, so the pull request is stale exactly
+      # when the inputs there differ from those at the branch tip: close it
+      # then, and leave a current one open.
       - name: Close a stale generated-outputs pull request
         if: failure()
         env:
@@ -173,18 +183,20 @@ jobs:
           BASE: ${{ github.ref_name }}
           BRANCH: bot/dfd-artefacts-${{ github.ref_name }}
         run: |
-          inputs=(':(glob)*.json' .github/scripts .github/workflows/generate-artifacts.yml)
-          git fetch --quiet --depth=1 origin "$BASE"
-          rc=0
-          git diff --quiet "$GITHUB_SHA" FETCH_HEAD -- "${inputs[@]}" || rc=$?
-          if [ "$rc" -ne 0 ]; then
-            [ "$rc" -eq 1 ] || exit "$rc"   # 1 means the inputs differ; anything else is an error
-            echo "The render inputs on ${BASE} changed after ${GITHUB_SHA}; leaving the bot pull request to that run."
-            exit 0
-          fi
           open_pr=$(gh pr list --repo "$GITHUB_REPOSITORY" --head "$BRANCH" --base "$BASE" \
                       --state open --json number --jq '.[].number')
-          if [ -n "$open_pr" ]; then
-            gh pr close "$open_pr" --repo "$GITHUB_REPOSITORY" \
-              --comment "Closed by failed run ${GITHUB_RUN_ID}: these outputs predate ${GITHUB_SHA}. Re-run the workflow to regenerate them."
+          if [ -z "$open_pr" ]; then
+            exit 0
           fi
+          inputs=(':(glob)*.json' .github/scripts .github/workflows/generate-artifacts.yml)
+          git fetch --quiet --depth=2 origin "+refs/heads/${BRANCH}:refs/remotes/origin/${BRANCH}"
+          rendered_from=$(git rev-parse "refs/remotes/origin/${BRANCH}^")
+          git fetch --quiet --depth=1 origin "$BASE"
+          rc=0
+          git diff --quiet "$rendered_from" FETCH_HEAD -- "${inputs[@]}" || rc=$?
+          case $rc in
+            0) echo "Pull request #${open_pr} was rendered from the current inputs; leaving it open." ;;
+            1) gh pr close "$open_pr" --repo "$GITHUB_REPOSITORY" \
+                 --comment "Closed by failed run ${GITHUB_RUN_ID}: rendered from ${rendered_from}, whose inputs no longer match ${BASE}. Re-run the workflow to regenerate." ;;
+            *) exit "$rc" ;;
+          esac
