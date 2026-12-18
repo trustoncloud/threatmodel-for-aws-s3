@@ -13,6 +13,7 @@ env:
 permissions:
   id-token: write
   contents: write
+  pull-requests: write
   actions: read
 
 jobs:
@@ -60,18 +61,6 @@ jobs:
         run: |
           python .github/scripts/render.py
 
-      - name: Commit and push generated outputs
-        run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
-          git add "img" "${XML_NAME}"
-          if git diff --cached --quiet; then
-            echo "No changes to commit"
-          else
-            git commit -m "Generate DFD artefacts"
-            git push
-          fi
-
       - name: Upload DFD XML artifact
         uses: actions/upload-artifact@v7
         with:
@@ -92,3 +81,41 @@ jobs:
             *.docx
             *.pdf
             *.json
+
+      # main requires a pull request approved by main-approvers (the "Owner
+      # approval required" ruleset), and github-actions is deliberately not
+      # exempt: an exemption would let any workflow push to main unreviewed.
+      # So the generated files go to one bot branch per base branch and land
+      # through a pull request. This step runs last so the release above never
+      # waits on it. Opening the pull request needs the repository setting
+      # "Allow GitHub Actions to create and approve pull requests"
+      # (Settings > Actions > General > Workflow permissions).
+      - name: Propose generated outputs in a pull request
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BASE: ${{ github.ref_name }}
+          BRANCH: bot/dfd-artefacts-${{ github.ref_name }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add "img" "${XML_NAME}"
+          if git diff --cached --quiet; then
+            echo "No changes to commit"
+            exit 0
+          fi
+          git commit -m "Generate DFD artefacts"
+          # Rebuilt from this run's commit every time, so an open pull request
+          # always carries the latest generated outputs.
+          git push --force origin "HEAD:refs/heads/${BRANCH}"
+          open_pr=$(gh pr list --repo "$GITHUB_REPOSITORY" --head "$BRANCH" --base "$BASE" \
+                      --state open --json number --jq '.[].number')
+          if [ -n "$open_pr" ]; then
+            echo "Updated pull request #${open_pr} from ${BRANCH}"
+            exit 0
+          fi
+          if ! gh pr create --repo "$GITHUB_REPOSITORY" --head "$BRANCH" --base "$BASE" \
+                 --title "Generate DFD artefacts" \
+                 --body "DFD images and draw.io XML regenerated from ${GITHUB_SHA} by run ${GITHUB_RUN_ID}."; then
+            echo "::error::Could not open the pull request; the outputs are on branch ${BRANCH}. Enable 'Allow GitHub Actions to create and approve pull requests' (Settings > Actions > General) or open it by hand."
+            exit 1
+          fi
