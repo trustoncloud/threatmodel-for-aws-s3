@@ -3,8 +3,12 @@ name: Generate artifact from ThreatModel JSON
 on:
   push:
     branches: [ main ]
+    # Everything the generated outputs depend on, so a change to any of them
+    # regenerates (or closes) the bot pull request instead of leaving it stale.
     paths:
       - '*.json'
+      - '.github/scripts/**'
+      - '.github/workflows/generate-artifacts.yml'
   workflow_dispatch:
 
 env:
@@ -67,11 +71,31 @@ jobs:
           name: dfd-xml
           path: ${{ env.XML_NAME }}
 
+      # Releases ship the ThreatModel files, so only a change to them, or a
+      # manual run, publishes one. Runs started by the render scripts or this
+      # workflow only refresh the generated outputs.
+      - name: Check whether the ThreatModel JSON changed
+        id: json
+        env:
+          BEFORE: ${{ github.event.before }}
+        run: |
+          if [ "$GITHUB_EVENT_NAME" != push ] || [ -z "$BEFORE" ] \
+             || [ "$BEFORE" = 0000000000000000000000000000000000000000 ] \
+             || ! git fetch --quiet --depth=1 origin "$BEFORE"; then
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          elif git diff --quiet "$BEFORE" "$GITHUB_SHA" -- ':(glob)*.json'; then
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Compute release tag
+        if: steps.json.outputs.changed == 'true'
         run: |
           python -c "import time,datetime; print('RELEASE_TAG=%s-%d'%(datetime.datetime.utcnow().strftime('%Y%m%d'), int(time.time())))" >> $GITHUB_ENV
 
       - name: Create release
+        if: steps.json.outputs.changed == 'true'
         uses: softprops/action-gh-release@v3
         with:
           tag_name: ${{ env.RELEASE_TAG }}
@@ -96,10 +120,17 @@ jobs:
           BASE: ${{ github.ref_name }}
           BRANCH: bot/dfd-artefacts-${{ github.ref_name }}
         run: |
-          # Only the run for the branch's current tip may touch the bot pull
-          # request, so an older run finishing late cannot overwrite newer outputs.
-          if [ "$(git ls-remote origin "refs/heads/${BASE}" | cut -f1)" != "$GITHUB_SHA" ]; then
-            echo "${BASE} has moved past ${GITHUB_SHA}; the run for the newer commit proposes the outputs."
+          # Only a run whose render inputs match the branch's current tip may
+          # touch the bot pull request. If they changed after this run's commit,
+          # the run for that change owns it, so an older run finishing late can
+          # neither overwrite nor close newer outputs.
+          inputs=(':(glob)*.json' .github/scripts .github/workflows/generate-artifacts.yml)
+          git fetch --quiet --depth=1 origin "$BASE"
+          rc=0
+          git diff --quiet "$GITHUB_SHA" FETCH_HEAD -- "${inputs[@]}" || rc=$?
+          if [ "$rc" -ne 0 ]; then
+            [ "$rc" -eq 1 ] || exit "$rc"   # 1 means the inputs differ; anything else is an error
+            echo "The render inputs on ${BASE} changed after ${GITHUB_SHA}; the run for that change proposes the outputs."
             exit 0
           fi
           open_pr=$(gh pr list --repo "$GITHUB_REPOSITORY" --head "$BRANCH" --base "$BASE" \
@@ -132,8 +163,9 @@ jobs:
           fi
 
       # When this run fails, a pull request left open by an earlier run carries
-      # outputs from an older commit: close it rather than leave it mergeable.
-      # Skipped when the branch has moved on, since a newer run owns it then.
+      # outputs from older render inputs: close it rather than leave it
+      # mergeable. Skipped when the inputs changed again after this run's
+      # commit, since the run for that change owns the pull request then.
       - name: Close a stale generated-outputs pull request
         if: failure()
         env:
@@ -141,8 +173,13 @@ jobs:
           BASE: ${{ github.ref_name }}
           BRANCH: bot/dfd-artefacts-${{ github.ref_name }}
         run: |
-          if [ "$(git ls-remote origin "refs/heads/${BASE}" | cut -f1)" != "$GITHUB_SHA" ]; then
-            echo "${BASE} has moved past ${GITHUB_SHA}; leaving the bot pull request to the newer run."
+          inputs=(':(glob)*.json' .github/scripts .github/workflows/generate-artifacts.yml)
+          git fetch --quiet --depth=1 origin "$BASE"
+          rc=0
+          git diff --quiet "$GITHUB_SHA" FETCH_HEAD -- "${inputs[@]}" || rc=$?
+          if [ "$rc" -ne 0 ]; then
+            [ "$rc" -eq 1 ] || exit "$rc"   # 1 means the inputs differ; anything else is an error
+            echo "The render inputs on ${BASE} changed after ${GITHUB_SHA}; leaving the bot pull request to that run."
             exit 0
           fi
           open_pr=$(gh pr list --repo "$GITHUB_REPOSITORY" --head "$BRANCH" --base "$BASE" \
