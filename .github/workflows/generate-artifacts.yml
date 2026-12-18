@@ -96,19 +96,30 @@ jobs:
           BASE: ${{ github.ref_name }}
           BRANCH: bot/dfd-artefacts-${{ github.ref_name }}
         run: |
+          # Only the run for the branch's current tip may touch the bot pull
+          # request, so an older run finishing late cannot overwrite newer outputs.
+          if [ "$(git ls-remote origin "refs/heads/${BASE}" | cut -f1)" != "$GITHUB_SHA" ]; then
+            echo "${BASE} has moved past ${GITHUB_SHA}; the run for the newer commit proposes the outputs."
+            exit 0
+          fi
+          open_pr=$(gh pr list --repo "$GITHUB_REPOSITORY" --head "$BRANCH" --base "$BASE" \
+                      --state open --json number --jq '.[].number')
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
           git add "img" "${XML_NAME}"
           if git diff --cached --quiet; then
             echo "No changes to commit"
+            # A pull request left open by an earlier run would now be stale.
+            if [ -n "$open_pr" ]; then
+              gh pr close "$open_pr" --repo "$GITHUB_REPOSITORY" --delete-branch \
+                --comment "Closed by run ${GITHUB_RUN_ID}: the outputs generated from ${GITHUB_SHA} already match ${BASE}."
+            fi
             exit 0
           fi
           git commit -m "Generate DFD artefacts"
           # Rebuilt from this run's commit every time, so an open pull request
           # always carries the latest generated outputs.
           git push --force origin "HEAD:refs/heads/${BRANCH}"
-          open_pr=$(gh pr list --repo "$GITHUB_REPOSITORY" --head "$BRANCH" --base "$BASE" \
-                      --state open --json number --jq '.[].number')
           if [ -n "$open_pr" ]; then
             echo "Updated pull request #${open_pr} from ${BRANCH}"
             exit 0
@@ -118,4 +129,25 @@ jobs:
                  --body "DFD images and draw.io XML regenerated from ${GITHUB_SHA} by run ${GITHUB_RUN_ID}."; then
             echo "::error::Could not open the pull request; the outputs are on branch ${BRANCH}. Enable 'Allow GitHub Actions to create and approve pull requests' (Settings > Actions > General) or open it by hand."
             exit 1
+          fi
+
+      # When this run fails, a pull request left open by an earlier run carries
+      # outputs from an older commit: close it rather than leave it mergeable.
+      # Skipped when the branch has moved on, since a newer run owns it then.
+      - name: Close a stale generated-outputs pull request
+        if: failure()
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BASE: ${{ github.ref_name }}
+          BRANCH: bot/dfd-artefacts-${{ github.ref_name }}
+        run: |
+          if [ "$(git ls-remote origin "refs/heads/${BASE}" | cut -f1)" != "$GITHUB_SHA" ]; then
+            echo "${BASE} has moved past ${GITHUB_SHA}; leaving the bot pull request to the newer run."
+            exit 0
+          fi
+          open_pr=$(gh pr list --repo "$GITHUB_REPOSITORY" --head "$BRANCH" --base "$BASE" \
+                      --state open --json number --jq '.[].number')
+          if [ -n "$open_pr" ]; then
+            gh pr close "$open_pr" --repo "$GITHUB_REPOSITORY" \
+              --comment "Closed by failed run ${GITHUB_RUN_ID}: these outputs predate ${GITHUB_SHA}. Re-run the workflow to regenerate them."
           fi
